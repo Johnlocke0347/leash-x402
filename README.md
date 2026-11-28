@@ -10,7 +10,13 @@
 
 **Leash — Solana x402 Circuit Breaker** is a non-custodial Solana Anchor spending control plane that isolates autonomous AI agent hot keys from treasury custody during HTTP `402 Payment Required` (`x402`) settlement flows. A human or multisig **Vault Owner** deposits SPL liquidity into a PDA-controlled vault and issues bounded **Session** mandates to ephemeral **Agent Signers**. Any policy violation commits an irreversible on-chain circuit-breaker trip (`SessionStatus::Tripped`) in a non-reverting transaction while transferring **zero** tokens and allocating **zero** settlement receipts.
 
-> **Wire Profile Note (`x402-leash-v2`):** Leash's HTTP verifier (`/api/x402/resource`) implements `x402-leash-v2`, a custom canonical `Receipt`-PDA + `Vault.mint` verification profile (`X-402-Vault`, `X-402-Mint`, `X-402-Nonce`, `X-402-Tx-Signature`). It is purpose-built to prove non-reverting circuit-breaker verification on Solana and is not yet wire-compatible out of the box with generic x402 V2 `PAYMENT-REQUIRED` / `accepts[]` facilitator clients (see *Known Limitations & Roadmap* below).
+> **Wire Profile Note (`x402-leash-v2`):** Leash's HTTP verifier (`/api/x402/resource`) implements `x402-leash-v2`, a custom canonical `Receipt`-PDA + `Vault.mint` verification profile (`X-402-Vault`, `X-402-Mint`, `X-402-Nonce`, optional informational `X-402-Tx-Signature`). It is purpose-built to prove non-reverting circuit-breaker verification on Solana and maps cleanly onto generic x402 V2 `PAYMENT-REQUIRED` / `accepts[]` facilitator fields (see [`SPEC.md` §5](./SPEC.md#5-x402-v2-migration-mapping-table)).
+
+### Why Now & Positioning
+- **Target Buyers:** Autonomous AI agent operators (delegating sub-second API budgets without exposing treasury keys) and paid-API providers (requiring replay-safe, zero-chargeback Solana `x402` verification).
+- **vs. Squads Multisigs:** Human co-signer queues secure cold treasuries, but cannot approve sub-second autonomous HTTP `402` micro-spends; Leash sits *downstream* as the bounded hot-session debit card funded from a cold/multisig owner.
+- **vs. Turnkey / Enclave Policy Keys:** Off-chain policy engines and MPC signers still require trusting off-chain enclave rules, whereas Leash enforces caps, merchant allowlists, and ATA integrity deterministically inside Solana BPF state.
+- **vs. Coinbase `x402` Facilitator:** Generic `x402` facilitators verify payment transfers, but have no payer-side non-reverting on-chain circuit breaker that permanently locks a hijacked session (`SessionStatus::Tripped`) with `0` tokens moved.
 
 ---
 
@@ -44,7 +50,7 @@ Autonomous AI agents executing HTTP `402 Payment Required` workflows hold hot si
 | **2x Boundary Burst Rate-Limit Bypass** | Continuous `u128` linear leaky-bucket refill eliminates fixed/tumbling window boundary resets. |
 | **Non-Reverting `x402` Settlement Spoofing** | Canonical `Receipt` PDA is allocated **only** on the passing settlement path; `/api/x402/resource` verifies the `Receipt` PDA on-chain rather than `tx.meta.err == null`. |
 | **Fake-Mint `x402` Vault Substitution** | Challenge binds `mint` in `sha256(method\|path\|merchant\|mint\|amount\|nonce)` AND `/api/x402/resource` fetches both `Receipt` and `Vault` (`receipt.vault`) on-chain to verify `vault.mint == expectedMint`. |
-| **Serverless Receipt Replay Across Cold Starts** | Atomic Upstash Redis / Vercel KV `SET key "1" EX ttl NX` (`app/src/lib/kv-store.ts`) enforces single-use `Receipt` redemption across concurrent serverless instances and fails closed (`HTTP 503`) on Vercel if Redis is unconfigured or unreachable. |
+| **Serverless Receipt Replay Across Cold Starts** | Atomic Upstash Redis / Vercel KV `SET key "1" EX 86400 NX` (`app/src/lib/kv-store.ts`) enforces single-use `Receipt` redemption across concurrent serverless instances and fails closed (`HTTP 503`) on Vercel if Redis is unconfigured or unreachable. |
 | **Pre-Funded / Dusted `Receipt` PDA DoS** | Uses `create_account` when `lamports == 0`, and falls back to `transfer` shortfall + `allocate` + `assign` signed by `Receipt` PDA seeds when pre-funded with dust lamports. |
 | **Vault Owner SOL Fee-Griefing & State Bloat** | `agent_signer` signs and pays tx fees + `Receipt` rent; expired `Receipt` and idle/tripped `Session` PDAs are permissionlessly reapable back to their original rent payers. |
 | **Global Emergency Incident** | `set_pause(true)` trips any active agent spend (`VaultPaused`) while `owner_withdraw` remains live at all times. |
@@ -66,15 +72,17 @@ See [`SPEC.md`](./SPEC.md) for byte-exact account layouts and deterministic poli
 
 ## 3. Why Continuous Leaky-Bucket Beats Tumbling Windows
 
-A fixed/tumbling window of capacity $C$ over window $W$ allows an adversary to spend $C$ at $t = W - \epsilon$ and another $C$ at $t = W + \epsilon$, draining $2C$ in $2\epsilon$ seconds.
+A fixed/tumbling window of capacity `C` over window `W` allows an adversary to spend `C` at `t = W - ε` and another `C` at `t = W + ε`, draining `2C` in `2ε` seconds.
 
-Leash enforces continuous linear refill in checked `u128` arithmetic before every spend:
+Leash enforces continuous linear refill in checked `u128` integer arithmetic before every spend:
 
-$$\text{refill} = \left\lfloor \frac{\max(0, t_{\text{now}} - t_{\text{last}}) \times \text{bucket\_cap}}{\text{window\_secs}} \right\rfloor$$
+```text
+elapsed   = max(0, now_ts - last_refill_ts)
+refill    = floor((elapsed * bucket_cap) / window_secs)
+available = min(bucket_cap, bucket_tokens + refill)
+```
 
-$$\text{available} = \min\left(\text{bucket\_cap},\ \text{bucket\_tokens} + \text{refill}\right)$$
-
-Over any arbitrary interval $\Delta t$, total outflow is strictly upper-bounded by $\text{bucket\_cap} + \lfloor \Delta t \cdot \text{bucket\_cap} / \text{window\_secs} \rfloor$.
+Over any arbitrary interval `Δt`, total outflow is strictly upper-bounded by `bucket_cap + floor((Δt * bucket_cap) / window_secs)`.
 
 ---
 
@@ -83,11 +91,11 @@ Over any arbitrary interval $\Delta t$, total outflow is strictly upper-bounded 
 1. **Sandbox MockUSDC vs. Production Devnet USDC (`4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):**
    - **Strict Production Default (`ALLOW_SANDBOX_MOCK_MINT !== "true"`):** `/api/x402/resource` ignores/rejects any caller-supplied `?mint=` query or `X-402-Mint` header (`HTTP 402`) and strictly enforces `EXPECTED_MINT` (defaulting to Circle Solana Devnet USDC `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`).
    - **Judge Sandbox Mode (`ALLOW_SANDBOX_MOCK_MINT="true"`):** Clearly disclosed in the UI banner and `GET /api/status` (`mintPolicy.mode: "sandbox_mock_mint"`). Step 1 creates an ephemeral 6-decimal SPL **MockUSDC** mint per browser vault so judges can evaluate all 6 adversarial and settlement flows in seconds without external USDC faucet bottlenecks, while still enforcing full `Vault.mint == challenge.mint` cryptographic binding on-chain.
-2. **Dual On-Chain `Vault` + `Receipt` Verification:**
-   - `/api/x402/resource` computes `request_hash = sha256("${method}|${path}|${merchant}|${mint}|${amount}|${nonce}")` and fetches **both** the canonical `Receipt` PDA (`[b"receipt", vault, request_hash]`) and `Vault` PDA (`receipt.vault`) from Solana Devnet, verifying ownership by `Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH`, canonical PDA bumps, `vault.mint == expectedMint`, `receipt.merchant`, `receipt.amount`, `receipt.requestHash`, and `currentSlot < receipt.expirySlot`.
+2. **Dual On-Chain `Vault` + `Receipt` Verification & `300`-Slot TTL Cap:**
+   - `/api/x402/resource` computes `request_hash = sha256("${method}|${path}|${merchant}|${mint}|${amount}|${nonce}")` and fetches **both** the canonical `Receipt` PDA (`[b"receipt", vault, request_hash]`) and `Vault` PDA (`receipt.vault`) from Solana Devnet, verifying ownership by `Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH`, canonical PDA bumps, `vault.mint == expectedMint`, `receipt.merchant`, `receipt.amount`, `receipt.requestHash`, and `0 < (receipt.expirySlot - currentSlot) <= 300` (`MAX_RECEIPT_REMAINING_SLOTS`) before touching Redis (`X-402-Tx-Signature` is treated strictly as unverified client metadata outside `verificationProof`).
 3. **Fail-Closed Atomic Serverless Replay & Faucet Cooldown Store (`app/src/lib/kv-store.ts`):**
    - Uses zero-dependency native `fetch` against Upstash Redis REST (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`, with automatic fallback to `KV_REST_API_URL` + `KV_REST_API_TOKEN` for Vercel Marketplace KV/Upstash integrations).
-   - Executes fail-closed atomic `["SET", key, "1", "EX", ttlSeconds, "NX"]` for single-use `x402` receipt redemption: if `VERCEL` is set without Redis credentials, or if Redis returns HTTP 5xx / network errors, `/api/x402/resource` fails closed with `HTTP 503` rather than degrading to per-instance memory or risking a replay.
+   - Executes fail-closed atomic `["SET", key, "1", "EX", 86400, "NX"]` (`24h` replay lock >> `300`-slot receipt window) for single-use `x402` receipt redemption: if `VERCEL` is set without Redis credentials, or if Redis returns HTTP 5xx / network errors, `/api/x402/resource` fails closed with `HTTP 503` rather than degrading to per-instance memory or risking a replay.
    - Enforces a 5-minute per-pubkey faucet lock and an Upstash `/pipeline` (`INCR` + `EXPIRE`) counter allowing **5 drips per 10 minutes per IP** so shared-NAT judges never hit false `429` lockouts, while preserving an in-memory fallback for non-Vercel local dev.
 
 ---
@@ -108,16 +116,36 @@ Full transaction logs and public keys are recorded in [`DEVNET_PROOF.md`](./DEVN
 
 ---
 
-## 6. Known Limitations & Roadmap
+## 6. Quickstart Integration Snippet (10-Line Agent Client)
 
-1. **Leaky-Bucket Sub-Window Remainder Truncation:** Refill uses floor integer division (`floor(elapsed * bucket_cap / window_secs)`) and advances `last_refill_ts = now_ts` on every valid spend. Rapid jittered sub-window spends can lose fractional token remainders (a liveness rounding conservatism that never weakens the security upper bound). **v2 fix:** carry fractional remainder (`refill_rem`) across spends.
-2. **Admin Pause & Idle Timeout Trip Semantics:** `VaultPaused` and `SessionIdleExpired` currently transition the `Session` into `SessionStatus::Tripped` rather than reverting transiently. **v2 fix:** split transient administrative/idle hard-reverts from permanent agent-fault circuit-breaker trips.
-3. **Forensic Persistence Across Session Reap:** Calling `revoke_session` or `reap_idle_session` closes the `Session` PDA to return rent to `vault.owner`; permanent post-reap forensic evidence is preserved in immutable on-chain `CircuitBreakerTripped` transaction logs. **v2 fix:** persist monotonic `trip_count` and `last_trip_reason` counters directly on the parent `Vault` PDA.
-4. **Ecosystem & Token Extensions:** Add SPL **Token-2022** (`InterfaceAccount<Mint/TokenAccount>`) transfer-hook/fee compatibility, multi-vault indexing per owner (`vault_id` seed), and a standard **x402 V2** `PAYMENT-REQUIRED` / `accepts[]` wire-header adapter alongside `x402-leash-v2`.
+```ts
+const { challenge } = await (await fetch("https://leash-x402.vercel.app/api/x402/resource")).json();
+const hash = hexToBytes(challenge.requestHashHex);
+const [receipt] = deriveReceiptPda(vaultPda, hash);
+const ix = buildExecuteAgentSpendIx({
+  agentSigner: agent.publicKey, vault: vaultPda, session: sessionPda, mint,
+  vaultAta, merchant: new PublicKey(challenge.merchant), merchantAta,
+  receipt, amount: BigInt(challenge.amount), requestHash: hash, receiptTtlSlots: 280n,
+});
+await sendAndConfirmTransaction(conn, new Transaction().add(ix), [agent]);
+const paid = await fetch("https://leash-x402.vercel.app/api/x402/resource", {
+  headers: { "X-402-Vault": vaultPda.toBase58(), "X-402-Mint": mint.toBase58(), "X-402-Nonce": challenge.nonce },
+});
+```
 
 ---
 
-## 7. Plug-and-Play Vercel + Upstash Deployment
+## 7. Known Limitations & Roadmap
+
+1. **Public Judge Sandbox Mock-Mint Mode (`ALLOW_SANDBOX_MOCK_MINT=true`):** The public demo console runs `sandbox_mock_mint`, accepting disposable per-vault `MockUSDC` mints so judges can execute 1-click Devnet demos without external USDC faucet bottlenecks. Production deployments set `ALLOW_SANDBOX_MOCK_MINT=false` to strictly enforce canonical USDC (`4zMMC9sr...`).
+2. **On-Chain Receipt TTL Upper Bound & Consumption:** The deployed Devnet program (`Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH`) checks `receipt_ttl_slots > 0` without an on-chain upper bound; the HTTP verifier closes the replay window via the `<= 300`-slot cap (`MAX_RECEIPT_REMAINING_SLOTS`) before touching Redis + a `24h` (`86,400s`) Upstash lock. **v2 fix:** add an on-chain `MAX_RECEIPT_TTL_SLOTS` cap + explicit receipt consumption.
+3. **Expired Receipt PDA Rent Sweeping:** `close_expired_receipt` returns rent lamports strictly to `receipt.rent_payer`; if an ephemeral agent keypair is discarded without sweeping expired receipts, those rent lamports remain stranded.
+4. **Leaky-Bucket Sub-Window Remainder Truncation:** Refill uses floor integer division (`floor(elapsed * bucket_cap / window_secs)`) and advances `last_refill_ts = now_ts` on every valid spend. Rapid jittered sub-window spends can lose fractional token remainders (a liveness conservatism that never weakens the security cap). **v2 fix:** carry fractional remainder (`refill_rem`) across spends.
+5. **Admin Pause, Idle Timeout & Post-Reap Telemetry:** `VaultPaused` and `SessionIdleExpired` currently commit `SessionStatus::Tripped`, and `reap_idle_session` closes the `Session` PDA (leaving permanent forensics in immutable `CircuitBreakerTripped` logs). **v2 fix:** split transient admin/idle hard-reverts from permanent trips, persist `trip_count` on `Vault`, and add **Token-2022** + standard **x402 V2** `PAYMENT-REQUIRED` / `accepts[]` wire adapters (see [`SPEC.md` §5](./SPEC.md#5-x402-v2-migration-mapping-table)).
+
+---
+
+## 8. Plug-and-Play Vercel + Upstash Deployment
 
 1. Import `Johnlocke0347/leash-x402` in Vercel and set **Root Directory** to **`app`**.
 2. Attach an **Upstash for Redis** store from the Vercel Marketplace — `app/src/lib/kv-store.ts` automatically detects `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` / `KV_REST_API_TOKEN`) with zero extra configuration.
@@ -135,10 +163,10 @@ Full transaction logs and public keys are recorded in [`DEVNET_PROOF.md`](./DEVN
 
 ---
 
-## 8. Local Run & Verification Instructions
+## 9. Local Run & Verification Instructions
 
 ```bash
-# 1. Run the 12-case localnet Anchor exploit suite & serverless Upstash/faucet unit tests
+# 1. Run the 12-case localnet Anchor exploit suite & serverless Upstash/faucet/TTL unit tests
 npm install && anchor test && npx ts-node -P ./tsconfig.json scripts/test-serverless-units.ts
 
 # 2. Install and build the standalone Next.js Judge Sandbox + x402 Receipt verifier API
@@ -147,3 +175,10 @@ npm install --prefix app && npm run build --prefix app
 # 3. Launch the Judge Sandbox UI at http://localhost:3000
 ALLOW_SANDBOX_MOCK_MINT=true npm run dev --prefix app
 ```
+
+---
+
+## 10. Builder / Team
+
+- **Ali Haider Khan** — BS Artificial Intelligence student at **NFC Institute of Engineering & Fertilizer Research**, Faisalabad, Pakistan
+- **GitHub:** [github.com/Johnlocke0347](https://github.com/Johnlocke0347)

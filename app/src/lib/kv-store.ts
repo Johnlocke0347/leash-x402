@@ -22,6 +22,7 @@ interface WindowCounterEntry {
 }
 
 const REDIS_FETCH_TIMEOUT_MS = 10_000;
+export const REDEEMED_RECEIPT_TTL_SECONDS = 24 * 60 * 60; // 24 hours (86,400s >> 300-slot Receipt TTL)
 
 const globalForKv = globalThis as unknown as {
   __leashAtomicFallbackMap?: Map<string, number>;
@@ -203,7 +204,7 @@ export async function claimAtomicKey(
  */
 export async function redeemReceiptAtomically(
   replayKey: string,
-  ttlSeconds: number
+  ttlSeconds: number = REDEEMED_RECEIPT_TTL_SECONDS
 ): Promise<
   | { ok: true; storeMode: AtomicStoreMode }
   | {

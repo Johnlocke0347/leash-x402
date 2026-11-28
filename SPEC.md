@@ -4,7 +4,7 @@
 **Target Cluster:** Solana Localnet & Devnet  
 **Framework:** Anchor `0.32.3` (`solana-cli 4.1.2`)
 
-Leash is a non-custodial, payer-side spending control plane and on-chain prompt-injection circuit breaker for Solana `x402` / `Pay.sh` autonomous agents. Vault owners retain full custody and emergency withdrawal rights over SPL liquidity while delegating tightly bounded, rate-limited spending sessions to ephemeral agent signers.
+Leash is a non-custodial, payer-side spending control plane and on-chain prompt-injection circuit breaker for Solana `x402` autonomous agents. Vault owners retain full custody and emergency withdrawal rights over SPL liquidity while delegating tightly bounded, rate-limited spending sessions to ephemeral agent signers.
 
 ---
 
@@ -193,3 +193,22 @@ All accounts include Anchor's 8-byte discriminator.
 ### 4.9 `owner_withdraw(amount: u64)`
 - Requires `owner` signer (`vault.owner == owner.key()`).
 - Transfers `amount` (`> 0`) SPL tokens via `transfer_checked` from `vault_ata` to `owner_ata` signed by `Vault` PDA seeds, **regardless of `vault.paused`**.
+
+---
+
+## 5. `x402 V2` Migration Mapping Table
+
+Leash's verifier (`/api/x402/resource`) currently speaks `x402-leash-v2`—an explicit header profile designed to make canonical `Receipt`-PDA + `Vault.mint` verification auditable in raw curl/DevTools traces. Every `x402-leash-v2` header and challenge field maps 1:1 onto standard **x402 V2** (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` base64 JSON) fields:
+
+| `x402-leash-v2` Wire Element | Direction | Standard `x402 V2` (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE`) Equivalent | Trust & Verification Role in Leash |
+| :--- | :--- | :--- | :--- |
+| `challenge.version` (`"x402-leash-v2"`) | `402` Server → Client | `x402Version: 2`, `accepts[i].scheme: "exact-solana-leash"` | Selects the non-reverting Leash Receipt-PDA settlement profile. |
+| `challenge.cluster` (`"devnet"`) | `402` Server → Client | `accepts[i].network` (`"solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"`) | CAIP-2 Solana Devnet chain identifier. |
+| `challenge.merchant` | `402` Server → Client | `accepts[i].payTo` | Allowlisted merchant pubkey verified against `receipt.merchant`. |
+| `challenge.mint` / `X-402-Mint` | Both | `accepts[i].asset` / `payload.accepted.asset` | Canonical SPL mint bound into `request_hash` and checked against on-chain `Vault.mint`. |
+| `challenge.amount` | `402` Server → Client | `accepts[i].amount` (base units string) | Exact SPL base units verified against `receipt.amount`. |
+| `challenge.receiptTtlSlots` (`280`) & `maxReceiptRemainingSlots` (`300`) | `402` Server → Client | `accepts[i].maxTimeoutSeconds` (`~120s`) + `accepts[i].extra.maxReceiptRemainingSlots` | Verifier rejects `remainingSlots <= 0` or `> 300` (`HTTP 402`) before touching Redis. |
+| `challenge.nonce` / `X-402-Nonce` | Both | `accepts[i].extra.nonce` / `payload.payload.nonce` | Server-issued challenge nonce bound into `sha256(method\|path\|merchant\|mint\|amount\|nonce)`. |
+| `X-402-Vault` | Client → Server | `payload.payload.vaultPda` | Payer `Vault` PDA; server fetches account on-chain to verify Anchor owner, bump, and `Vault.mint`. |
+| `X-402-Receipt` *(derived `[b"receipt", vault, request_hash]`)* | Derived Server-Side (or `payload.payload.receiptPda`) | `payload.payload.receiptPda` | Canonical proof of passing `execute_agent_spend`; unallocated on soft-trips (`tx.meta.err == null`). |
+| `X-402-Tx-Signature` *(optional)* | Client → Server | `payload.payload.txSignature` *(informational)* | Echoed as `clientSuppliedTxSignature` (`txSignatureVerified: false`); **never** trusted as settlement proof. |

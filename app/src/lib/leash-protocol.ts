@@ -32,7 +32,8 @@ export const X402_MERCHANT_PUBKEY = PublicKey.findProgramAddressSync(
 export const X402_CHALLENGE_AMOUNT = 250_000n; // 0.250000 USDC (6 decimals)
 export const X402_DRAIN_AMOUNT = 5_000_000n; // 5.000000 USDC (10x max_per_tx)
 export const X402_SALAMI_AMOUNT = 100n; // 0.000100 USDC
-export const X402_RECEIPT_TTL_SLOTS = 300n;
+export const X402_RECEIPT_TTL_SLOTS = 280n; // Client default (20-slot RPC lag buffer under 300-slot server max)
+export const MAX_RECEIPT_REMAINING_SLOTS = 300n; // Strict server-enforced upper bound (~2 min)
 
 export function formatX402CanonicalPreimage(params: {
   method: string;

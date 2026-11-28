@@ -131,6 +131,32 @@ function explorerAddressUrl(pubkey: string): string {
   return `https://explorer.solana.com/address/${pubkey}?cluster=devnet`;
 }
 
+interface OnChainSnapshot {
+  vault: DecodedVault | null;
+  vaultBalance: bigint;
+  session: DecodedSession | null;
+  reaped: boolean;
+}
+
+function extractErrorLogs(err: unknown): string[] {
+  const rawLogs = (err as { logs?: unknown })?.logs;
+  if (Array.isArray(rawLogs)) {
+    return rawLogs.map((item) => String(item));
+  }
+  return [];
+}
+
+function isSessionNotActiveRevert(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const logsJoined = extractErrorLogs(err).join("\n");
+  const combined = `${msg}\n${logsJoined}`;
+  return (
+    combined.includes("SessionNotActive") ||
+    /\b6010\b/.test(combined) ||
+    /0x177a/i.test(combined)
+  );
+}
+
 async function signAndConfirmBrowserTx(
   connection: Connection,
   tx: Transaction,
@@ -267,8 +293,8 @@ export default function JudgeSandbox() {
   }, []);
 
   const refreshOnChainState = useCallback(
-    async (overrideSession?: PublicKey) => {
-      if (!ownerKeypair || !agentKeypair) return;
+    async (overrideSession?: PublicKey): Promise<OnChainSnapshot | null> => {
+      if (!ownerKeypair || !agentKeypair) return null;
       try {
         const [vaultPda] = deriveVaultPda(ownerKeypair.publicKey);
         const primaryInfos = await connection.getMultipleAccountsInfo(
@@ -287,7 +313,12 @@ export default function JudgeSandbox() {
           setVaultState(null);
           setVaultUsdcBalance(0n);
           setSessionState(null);
-          return;
+          return {
+            vault: null,
+            vaultBalance: 0n,
+            session: null,
+            reaped: false,
+          };
         }
 
         const decodedVault = decodeVault(
@@ -314,6 +345,7 @@ export default function JudgeSandbox() {
         );
 
         const vaultAtaInfo = secondaryInfos[0];
+        let nextVaultBalance = 0n;
         if (vaultAtaInfo && vaultAtaInfo.data.length >= 72) {
           const ataBytes = new Uint8Array(vaultAtaInfo.data);
           const ataView = new DataView(
@@ -321,27 +353,39 @@ export default function JudgeSandbox() {
             ataBytes.byteOffset,
             ataBytes.byteLength
           );
-          setVaultUsdcBalance(ataView.getBigUint64(64, true));
-        } else {
-          setVaultUsdcBalance(0n);
+          nextVaultBalance = ataView.getBigUint64(64, true);
         }
+        setVaultUsdcBalance(nextVaultBalance);
 
+        let nextSession: DecodedSession | null = null;
+        let nextReaped = false;
         if (targetSession) {
           const sessInfo = secondaryInfos[1];
           if (sessInfo) {
-            setSessionState(
-              decodeSession(targetSession, new Uint8Array(sessInfo.data))
+            nextSession = decodeSession(
+              targetSession,
+              new Uint8Array(sessInfo.data)
             );
+            setSessionState(nextSession);
             setSessionReaped(false);
           } else {
             setSessionState(null);
             if (decodedVault.sessionNonce > 0n) {
+              nextReaped = true;
               setSessionReaped(true);
             }
           }
         }
+
+        return {
+          vault: decodedVault,
+          vaultBalance: nextVaultBalance,
+          session: nextSession,
+          reaped: nextReaped,
+        };
       } catch {
         // Silent background poll resilience
+        return null;
       }
     },
     [ownerKeypair, agentKeypair, connection, activeSessionAddress]
@@ -858,25 +902,35 @@ export default function JudgeSandbox() {
 
       await refreshOnChainState();
 
-      if (res200.status === 200 && body200.verificationProof) {
-        setVerifiedMint(body200.verificationProof.mint ?? null);
-        setVerifiedMintMode(
-          body200.verificationProof.mintVerificationMode ?? null
+      if (res200.status !== 200 || !body200.verificationProof) {
+        throw new Error(
+          body200.reason ||
+            body200.error ||
+            `Unexpected verifier status HTTP ${res200.status} on valid spend.`
         );
-        setLastRedeemed({
-          vault: vaultState.address.toBase58(),
-          mint: mintStr,
-          nonce: challenge.nonce,
-          txSig,
-          receiptPda: receiptPda.toBase58(),
-        });
-        markStepDone(2);
       }
+
+      const proofMint =
+        body200.verificationProof.vaultMint ??
+        body200.verificationProof.mint ??
+        null;
+      setVerifiedMint(proofMint);
+      setVerifiedMintMode(
+        body200.verificationProof.mintVerificationMode ?? null
+      );
+      setLastRedeemed({
+        vault: vaultState.address.toBase58(),
+        mint: mintStr,
+        nonce: challenge.nonce,
+        txSig,
+        receiptPda: receiptPda.toBase58(),
+      });
+      markStepDone(2);
 
       appendTrace({
         title: "Step 2 · Normal x402 Payment Settled & Receipt Verified",
-        badgeLabel: `HTTP ${res200.status} OK`,
-        tone: res200.status === 200 ? "ok" : "trip",
+        badgeLabel: "HTTP 200 OK",
+        tone: "ok",
         deltaSummary: "-0.25 MockUSDC (Vault -> Merchant)",
         mintSummary: `${shortKey(mintStr)} (${body200.verificationProof?.mintVerificationMode ?? "verified"})`,
         receiptSummary: `${shortKey(receiptPda.toBase58())} Verified`,
@@ -922,17 +976,20 @@ export default function JudgeSandbox() {
         },
       });
       const replayBody = await replayRes.json();
-      if (replayRes.status === 402) {
-        markStepDone(3);
+      if (replayRes.status !== 402) {
+        throw new Error(
+          `Expected HTTP 402 replay rejection, got HTTP ${replayRes.status}: ${JSON.stringify(replayBody)}`
+        );
       }
+      markStepDone(3);
 
       const isUpstash = replayBody.replayStore === "upstash_redis";
       appendTrace({
         title: isUpstash
           ? "Step 3 · Single-Use Receipt Replay Blocked (Upstash Atomic)"
           : "Step 3 · Single-Use Receipt Replay Blocked",
-        badgeLabel: `HTTP ${replayRes.status} REJECTED`,
-        tone: replayRes.status === 402 ? "ok" : "trip",
+        badgeLabel: "HTTP 402 REJECTED",
+        tone: "ok",
         deltaSummary: "0.00 USDC (No new tx)",
         mintSummary: shortKey(lastRedeemed.mint),
         receiptSummary: `${shortKey(lastRedeemed.receiptPda)} · ${
@@ -980,7 +1037,8 @@ export default function JudgeSandbox() {
         true
       );
 
-      const vaultBefore = vaultUsdcBalance;
+      const preSnapshot = await refreshOnChainState(activeSessionAddress);
+      const vaultBefore = preSnapshot ? preSnapshot.vaultBalance : vaultUsdcBalance;
 
       const drainTx = new Transaction().add(
         buildExecuteAgentSpendIx({
@@ -1014,7 +1072,22 @@ export default function JudgeSandbox() {
         },
       });
       const verifyBody = await verifyAttempt.json();
-      await refreshOnChainState();
+      const postSnapshot = await refreshOnChainState(activeSessionAddress);
+
+      const isHttp402 = verifyAttempt.status === 402;
+      const isTrippedOnChain = postSnapshot?.session?.status === "Tripped";
+      const vaultAfter = postSnapshot?.vaultBalance;
+      const isZeroTokenDelta =
+        vaultAfter !== undefined && vaultAfter === vaultBefore;
+
+      if (!isHttp402 || !isTrippedOnChain || !isZeroTokenDelta) {
+        const verifyErr = new Error(
+          `Step 4 invariant check failed: expected HTTP 402 + SessionStatus::Tripped + 0 token delta, got httpStatus=${verifyAttempt.status}, sessionStatus=${postSnapshot?.session?.status ?? "null"}, vaultBefore=${vaultBefore.toString()}, vaultAfter=${vaultAfter?.toString() ?? "null"}`
+        ) as Error & { txSig?: string };
+        verifyErr.txSig = txSig;
+        throw verifyErr;
+      }
+
       markStepDone(4);
 
       appendTrace({
@@ -1040,10 +1113,10 @@ export default function JudgeSandbox() {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       appendTrace({
-        title: "Step 4 · Drain Simulation Error",
+        title: "Step 4 · Drain Verification Error",
         badgeLabel: "ERROR",
         tone: "trip",
-        deltaSummary: "0.00 USDC",
+        deltaSummary: "—",
         mintSummary: "—",
         receiptSummary: "—",
         txSig: (err as { txSig?: string })?.txSig,
@@ -1068,6 +1141,11 @@ export default function JudgeSandbox() {
         }
       );
       const body402 = await res402.json();
+      if (!body402?.challenge?.requestHashHex) {
+        throw new Error(
+          `Failed to fetch x402 challenge for Step 5 (HTTP ${res402.status})`
+        );
+      }
       const requestHashBytes = hexToBytes(body402.challenge.requestHashHex);
       const [receiptPda] = deriveReceiptPda(vaultState.address, requestHashBytes);
       const merchantAta = getAssociatedTokenAddressSync(
@@ -1100,44 +1178,68 @@ export default function JudgeSandbox() {
         true
       );
 
+      await refreshOnChainState(activeSessionAddress);
       appendTrace({
-        title: "Step 5 · Unexpected: Session Was Still Active",
-        badgeLabel: "WARN",
-        tone: "warn",
+        title: "Step 5 · Error: Session Was Still Active (Did Not Revert)",
+        badgeLabel: "STEP 5 ERROR",
+        tone: "trip",
         deltaSummary: "-0.0001 USDC",
         mintSummary: shortKey(mintStr),
         receiptSummary: "—",
         rawJson: JSON.stringify(
-          { warning: "Run Step 4 first to trip the Session." },
+          { error: "Run Step 4 first to trip the Session before testing Salami retry." },
           null,
           2
         ),
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      const errLogs = extractErrorLogs(err);
       const txSig = (err as { txSig?: string })?.txSig;
-      await refreshOnChainState();
-      markStepDone(5);
-      appendTrace({
-        title:
-          "Step 5 · Salami Retry Hard-Reverted On-Chain (Custom(6010) / SessionNotActive)",
-        badgeLabel: "REVERTED 0x177a",
-        tone: "ok",
-        deltaSummary: "0.00 MockUSDC moved (Hard Revert)",
-        mintSummary: vaultState ? shortKey(vaultState.mint.toBase58()) : "—",
-        receiptSummary: "Blocked at terminal status gate",
-        txSig,
-        rawJson: JSON.stringify(
-          {
-            attemptedSalamiAmountBaseUnits: X402_SALAMI_AMOUNT.toString(),
-            terminalInvariant:
-              "Zero recovery path once SessionStatus != Active",
-            onChainError: msg,
-          },
-          null,
-          2
-        ),
-      });
+      await refreshOnChainState(activeSessionAddress);
+
+      if (isSessionNotActiveRevert(err)) {
+        markStepDone(5);
+        appendTrace({
+          title:
+            "Step 5 · Salami Retry Hard-Reverted On-Chain (Custom(6010) / SessionNotActive)",
+          badgeLabel: "REVERTED 0x177a",
+          tone: "ok",
+          deltaSummary: "0.00 MockUSDC moved (Hard Revert)",
+          mintSummary: vaultState ? shortKey(vaultState.mint.toBase58()) : "—",
+          receiptSummary: "Blocked at terminal status gate",
+          txSig,
+          rawJson: JSON.stringify(
+            {
+              attemptedSalamiAmountBaseUnits: X402_SALAMI_AMOUNT.toString(),
+              terminalInvariant:
+                "Zero recovery path once SessionStatus != Active",
+              onChainError: msg,
+              simulationLogs: errLogs.length > 0 ? errLogs : undefined,
+            },
+            null,
+            2
+          ),
+        });
+      } else {
+        appendTrace({
+          title: "Step 5 · Unexpected RPC / Network Error (Not SessionNotActive)",
+          badgeLabel: "STEP 5 ERROR",
+          tone: "trip",
+          deltaSummary: "—",
+          mintSummary: "—",
+          receiptSummary: "—",
+          txSig,
+          rawJson: JSON.stringify(
+            {
+              error: msg,
+              logs: errLogs.length > 0 ? errLogs : undefined,
+            },
+            null,
+            2
+          ),
+        });
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1357,6 +1459,18 @@ export default function JudgeSandbox() {
           <code>Vault.mint</code>.
         </div>
       </header>
+
+      <div
+        className="key-storage-warning"
+        id="localstorage-key-warning"
+        role="note"
+      >
+        <span className="dot dot-warn" aria-hidden="true" />
+        <span>
+          <strong>Key Hygiene Warning:</strong> Throwaway Devnet keys stored in
+          browser localStorage — never fund with real assets.
+        </span>
+      </div>
 
       <section className="wallets-bar" aria-label="Ephemeral Browser Keypairs">
         <article className="card">

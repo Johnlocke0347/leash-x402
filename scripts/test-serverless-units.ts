@@ -1,12 +1,13 @@
 import assert from "assert";
 import http from "http";
 import { AddressInfo } from "net";
-import { Keypair } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
 import {
   loadServerFaucetKeypair,
   parseFaucetSecretKey,
 } from "../app/src/lib/faucet-key";
 import {
+  REDEEMED_RECEIPT_TTL_SECONDS,
   acquireAtomicLock,
   getAtomicStoreMode,
   getRedisCredentials,
@@ -14,6 +15,21 @@ import {
   redeemReceiptAtomically,
   resetInMemoryStoreForTests,
 } from "../app/src/lib/kv-store";
+import {
+  ACCOUNT_DISCRIMINATORS,
+  DEVNET_USDC_MINT,
+  LEASH_PROGRAM_ID,
+  MAX_RECEIPT_REMAINING_SLOTS,
+  X402_CHALLENGE_AMOUNT,
+  X402_MERCHANT_PUBKEY,
+  deriveReceiptPda,
+  deriveSessionPda,
+  deriveVaultPda,
+} from "../app/src/lib/leash-protocol";
+import {
+  computeChallengeHash,
+  verifyAndRedeemX402Get,
+} from "../app/src/lib/x402-verifier";
 
 const BASE58_ALPHABET =
   "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -485,7 +501,286 @@ async function run(): Promise<void> {
     console.log(
       "  [PASS] 5. faucet-key.ts parses raw/multiline/quoted JSON arrays & base58, rejecting all invalid inputs"
     );
-    console.log("=== ALL 5 SERVERLESS UNIT SUITES PASSED ===");
+
+    // -------------------------------------------------------------------------
+    // 6. x402-verifier.ts rejects remainingSlots > 300 BEFORE touching Redis,
+    //    enforces 24h (86400s) replay lock, and keeps verificationProof pure
+    // -------------------------------------------------------------------------
+    assert.strictEqual(
+      REDEEMED_RECEIPT_TTL_SECONDS,
+      24 * 60 * 60,
+      "REDEEMED_RECEIPT_TTL_SECONDS must be 24 hours (86400s)"
+    );
+    assert.strictEqual(
+      MAX_RECEIPT_REMAINING_SLOTS,
+      300n,
+      "MAX_RECEIPT_REMAINING_SLOTS must be 300 slots"
+    );
+
+    const ownerKp = Keypair.generate();
+    const agentKp = Keypair.generate();
+    const [vaultPda, vaultBump] = deriveVaultPda(
+      ownerKp.publicKey,
+      LEASH_PROGRAM_ID
+    );
+    const [sessionPda] = deriveSessionPda(vaultPda, 0n, LEASH_PROGRAM_ID);
+    const dummyVaultAta = Keypair.generate().publicKey;
+
+    function buildRawVaultBytes(mint: PublicKey): Buffer {
+      const buf = Buffer.alloc(150);
+      buf.set(ACCOUNT_DISCRIMINATORS.vault, 0);
+      buf.set(ownerKp.publicKey.toBytes(), 8);
+      buf.set(mint.toBytes(), 40);
+      buf.set(dummyVaultAta.toBytes(), 72);
+      buf[104] = 0; // paused = false
+      buf.writeBigUInt64LE(1n, 105); // sessionNonce = 1
+      buf.writeUInt32LE(1, 113); // allowlistLen = 1
+      buf.set(X402_MERCHANT_PUBKEY.toBytes(), 117);
+      buf[149] = vaultBump;
+      return buf;
+    }
+
+    function buildRawReceiptBytes(params: {
+      requestHashBytes: Uint8Array;
+      expirySlot: bigint;
+      bump: number;
+    }): Buffer {
+      const buf = Buffer.alloc(185);
+      buf.set(ACCOUNT_DISCRIMINATORS.receipt, 0);
+      buf.set(vaultPda.toBytes(), 8);
+      buf.set(sessionPda.toBytes(), 40);
+      buf.set(X402_MERCHANT_PUBKEY.toBytes(), 72);
+      buf.writeBigUInt64LE(X402_CHALLENGE_AMOUNT, 104);
+      buf.set(params.requestHashBytes, 112);
+      buf.writeBigUInt64LE(params.expirySlot, 144);
+      buf.set(agentKp.publicKey.toBytes(), 152);
+      buf[184] = params.bump;
+      return buf;
+    }
+
+    const mockCurrentSlot = 500_000_000;
+    const rpcAccounts = new Map<string, { owner: string; data: Buffer }>();
+
+    const rpcServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const handleOne = (item: {
+          id: unknown;
+          method: string;
+          params?: unknown[];
+        }) => {
+          if (item.method === "getSlot") {
+            return { jsonrpc: "2.0", id: item.id, result: mockCurrentSlot };
+          }
+          if (item.method === "getAccountInfo") {
+            const pk = String(item.params?.[0] ?? "");
+            const acc = rpcAccounts.get(pk);
+            return {
+              jsonrpc: "2.0",
+              id: item.id,
+              result: {
+                context: { slot: mockCurrentSlot },
+                value: acc
+                  ? {
+                      data: [acc.data.toString("base64"), "base64"],
+                      executable: false,
+                      lamports: 2_500_000,
+                      owner: acc.owner,
+                      rentEpoch: 0,
+                    }
+                  : null,
+              },
+            };
+          }
+          return {
+            jsonrpc: "2.0",
+            id: item.id,
+            error: { code: -32601, message: `Unsupported RPC: ${item.method}` },
+          };
+        };
+
+        const out = Array.isArray(parsed)
+          ? parsed.map(handleOne)
+          : handleOne(parsed);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(out));
+      });
+    });
+
+    await new Promise<void>((r) => rpcServer.listen(0, "127.0.0.1", () => r()));
+    const rpcPort = (rpcServer.address() as AddressInfo).port;
+    const prevRpcEnv = process.env.SOLANA_RPC_URL;
+
+    try {
+      process.env.SOLANA_RPC_URL = `http://127.0.0.1:${rpcPort}`;
+      process.env.UPSTASH_REDIS_REST_URL = baseUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = mockToken;
+      state.kv.clear();
+      state.requests.length = 0;
+
+      rpcAccounts.set(vaultPda.toBase58(), {
+        owner: LEASH_PROGRAM_ID.toBase58(),
+        data: buildRawVaultBytes(DEVNET_USDC_MINT),
+      });
+
+      // 6a. Oversized TTL Receipt (remainingSlots = 50_000_000 > 300) -> HTTP 402 BEFORE touching Redis
+      const nonceOversized = "nonce_oversized_ttl_50000000";
+      const chOversized = computeChallengeHash(DEVNET_USDC_MINT, nonceOversized);
+      const [receiptOversizedPda, receiptOversizedBump] = deriveReceiptPda(
+        vaultPda,
+        chOversized.hashBytes,
+        LEASH_PROGRAM_ID
+      );
+      rpcAccounts.set(receiptOversizedPda.toBase58(), {
+        owner: LEASH_PROGRAM_ID.toBase58(),
+        data: buildRawReceiptBytes({
+          requestHashBytes: chOversized.hashBytes,
+          expirySlot: BigInt(mockCurrentSlot + 50_000_000),
+          bump: receiptOversizedBump,
+        }),
+      });
+
+      const resOversized = await verifyAndRedeemX402Get({
+        callerMintParam: DEVNET_USDC_MINT.toBase58(),
+        vaultHeader: vaultPda.toBase58(),
+        nonceHeader: nonceOversized,
+        txSigHeader: "FakeClientTxSig1111111111111111111111111111111",
+      });
+      assert.strictEqual(
+        resOversized.status,
+        402,
+        "Receipt with remainingSlots=50000000 (> 300) MUST be rejected with HTTP 402"
+      );
+      assert(
+        String(resOversized.body.reason ?? "").includes(
+          "Receipt TTL exceeds protocol maximum (300 slots)"
+        ),
+        `Expected oversized TTL rejection reason, got: ${String(resOversized.body.reason)}`
+      );
+      assert.strictEqual(
+        state.requests.length,
+        0,
+        "Oversized TTL Receipt MUST be rejected BEFORE touching Redis (0 Upstash requests)"
+      );
+
+      // 6b. Expired Receipt (remainingSlots = 0) -> HTTP 402 BEFORE touching Redis
+      const nonceExpired = "nonce_expired_ttl_0000";
+      const chExpired = computeChallengeHash(DEVNET_USDC_MINT, nonceExpired);
+      const [receiptExpiredPda, receiptExpiredBump] = deriveReceiptPda(
+        vaultPda,
+        chExpired.hashBytes,
+        LEASH_PROGRAM_ID
+      );
+      rpcAccounts.set(receiptExpiredPda.toBase58(), {
+        owner: LEASH_PROGRAM_ID.toBase58(),
+        data: buildRawReceiptBytes({
+          requestHashBytes: chExpired.hashBytes,
+          expirySlot: BigInt(mockCurrentSlot),
+          bump: receiptExpiredBump,
+        }),
+      });
+
+      const resExpired = await verifyAndRedeemX402Get({
+        callerMintParam: DEVNET_USDC_MINT.toBase58(),
+        vaultHeader: vaultPda.toBase58(),
+        nonceHeader: nonceExpired,
+        txSigHeader: null,
+      });
+      assert.strictEqual(resExpired.status, 402);
+      assert(String(resExpired.body.reason ?? "").includes("Receipt expired"));
+      assert.strictEqual(
+        state.requests.length,
+        0,
+        "Expired Receipt MUST be rejected BEFORE touching Redis"
+      );
+
+      // 6c. Valid Receipt (remainingSlots = 280 <= 300) -> HTTP 200, 24h Redis lock, pure verificationProof
+      const nonceValid = "nonce_valid_ttl_0280";
+      const chValid = computeChallengeHash(DEVNET_USDC_MINT, nonceValid);
+      const [receiptValidPda, receiptValidBump] = deriveReceiptPda(
+        vaultPda,
+        chValid.hashBytes,
+        LEASH_PROGRAM_ID
+      );
+      rpcAccounts.set(receiptValidPda.toBase58(), {
+        owner: LEASH_PROGRAM_ID.toBase58(),
+        data: buildRawReceiptBytes({
+          requestHashBytes: chValid.hashBytes,
+          expirySlot: BigInt(mockCurrentSlot + 280),
+          bump: receiptValidBump,
+        }),
+      });
+
+      const spoofedHeaderSig = "SpoofedUnverifiedSig999999999999999999999999";
+      const resValid = await verifyAndRedeemX402Get({
+        callerMintParam: DEVNET_USDC_MINT.toBase58(),
+        vaultHeader: vaultPda.toBase58(),
+        nonceHeader: nonceValid,
+        txSigHeader: spoofedHeaderSig,
+      });
+      assert.strictEqual(resValid.status, 200);
+      assert.strictEqual(state.requests.length, 1);
+      assert.deepStrictEqual(state.requests[0].body, [
+        "SET",
+        `leash:x402:receipt:${chValid.hashHex}`,
+        "1",
+        "EX",
+        86400,
+        "NX",
+      ]);
+
+      const proof = resValid.body.verificationProof as Record<string, unknown>;
+      assert.strictEqual(
+        "txSignature" in proof,
+        false,
+        "Unverified X-402-Tx-Signature MUST NOT appear inside verificationProof"
+      );
+      assert.strictEqual(proof.receiptPda, receiptValidPda.toBase58());
+      assert.strictEqual(proof.vaultPda, vaultPda.toBase58());
+      assert.strictEqual(proof.vaultMint, DEVNET_USDC_MINT.toBase58());
+      assert.strictEqual(proof.amount, X402_CHALLENGE_AMOUNT.toString());
+      assert.strictEqual(proof.expirySlot, mockCurrentSlot + 280);
+      assert.strictEqual(proof.remainingSlots, 280);
+
+      assert.strictEqual(
+        resValid.body.clientSuppliedTxSignature,
+        spoofedHeaderSig
+      );
+      assert.strictEqual(resValid.body.txSignatureVerified, false);
+
+      const clientMeta = resValid.body.clientMetadata as Record<string, unknown>;
+      assert.strictEqual(
+        clientMeta.clientSuppliedTxSignature,
+        spoofedHeaderSig
+      );
+      assert.strictEqual(clientMeta.txSignatureVerified, false);
+
+      // Replay of the redeemed valid Receipt -> HTTP 402
+      const resReplay = await verifyAndRedeemX402Get({
+        callerMintParam: DEVNET_USDC_MINT.toBase58(),
+        vaultHeader: vaultPda.toBase58(),
+        nonceHeader: nonceValid,
+        txSigHeader: spoofedHeaderSig,
+      });
+      assert.strictEqual(resReplay.status, 402);
+      assert(
+        String(resReplay.body.reason ?? "").includes("Receipt already redeemed")
+      );
+    } finally {
+      if (prevRpcEnv === undefined) {
+        delete process.env.SOLANA_RPC_URL;
+      } else {
+        process.env.SOLANA_RPC_URL = prevRpcEnv;
+      }
+      await new Promise<void>((r) => rpcServer.close(() => r()));
+    }
+
+    console.log(
+      "  [PASS] 6. x402-verifier.ts rejects remainingSlots > 300 (HTTP 402) before touching Redis, locks 24h (86400s), & isolates unverified X-402-Tx-Signature"
+    );
+    console.log("=== ALL 6 SERVERLESS UNIT SUITES PASSED ===");
   } finally {
     clearRedisEnv();
     delete process.env.FAUCET_SECRET_KEY;

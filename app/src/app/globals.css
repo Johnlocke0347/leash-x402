@@ -194,6 +194,24 @@ a:hover {
   font-size: 0.76rem;
 }
 
+.key-storage-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.79rem;
+  color: var(--ink-primary);
+  background: hsla(38, 92%, 50%, 0.09);
+  border: 1px solid hsla(38, 92%, 55%, 0.34);
+  border-radius: var(--radius-sm);
+  padding: 7px 12px;
+  margin-bottom: 12px;
+}
+
+.key-storage-warning strong {
+  color: var(--warn-fg);
+  font-weight: 600;
+}
+
 /* Wallets Bar */
 .wallets-bar {
   display: grid;
