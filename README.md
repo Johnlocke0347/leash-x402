@@ -2,8 +2,9 @@
 
 **Your AI agent gets a bounded debit card, not your treasury. If prompt injection tries to drain it, the session permanently trips on-chain with 0 tokens moved—and the x402 verifier rejects the unbacked transaction.**
 
-- **Live Judge Security Console (Vercel):** [https://leash-x402.vercel.app](https://leash-x402.vercel.app)
-- **Live Solana Devnet Program ID:** [`Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH`](https://explorer.solana.com/address/Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH?cluster=devnet)
+- **Live App (Judge Security Console):** [https://leash-x402.vercel.app](https://leash-x402.vercel.app)
+- **Demo Video (1:52):** [https://youtu.be/oAPO7pd0YWY](https://youtu.be/oAPO7pd0YWY)
+- **Devnet Program ID:** [`Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH`](https://explorer.solana.com/address/Gyka77keaTzBgPj12CrqEJFoZpZodjh1tzHeERAP9ZRH?cluster=devnet)
 - **Devnet Deploy Transaction:** [`FzaMmyRUyrxWu7EP4Erzkj2yVpKXC1y1aKEywsEZACReDLU9r9ipd1T6MYa6Q55QYr8iMh2kMtC5XcRbLExtXoc`](https://explorer.solana.com/tx/FzaMmyRUyrxWu7EP4Erzkj2yVpKXC1y1aKEywsEZACReDLU9r9ipd1T6MYa6Q55QYr8iMh2kMtC5XcRbLExtXoc?cluster=devnet)
 - **On-Chain IDL Account:** [`F4kiQFPBNQ4EYHacVLVRB8g5AT54p7WdwiQtZWo1vuYG`](https://explorer.solana.com/address/F4kiQFPBNQ4EYHacVLVRB8g5AT54p7WdwiQtZWo1vuYG?cluster=devnet)
 
