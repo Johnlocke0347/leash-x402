@@ -59,10 +59,11 @@ function buildX402RequestHash(
   method: string,
   path: string,
   merchant: PublicKey,
+  mint: PublicKey,
   amount: bigint | number,
   nonce: string
 ): number[] {
-  const canonical = `${method}|${path}|${merchant.toBase58()}|${amount.toString()}|${nonce}`;
+  const canonical = `${method}|${path}|${merchant.toBase58()}|${mint.toBase58()}|${amount.toString()}|${nonce}`;
   return Array.from(createHash("sha256").update(canonical).digest());
 }
 
@@ -403,6 +404,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/x402/resource",
       merchant1.publicKey,
+      usdcMint,
       spendAmount,
       "nonce-happy-1"
     );
@@ -466,6 +468,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/x402/resource",
       merchant1.publicKey,
+      usdcMint,
       100_000,
       "nonce-long-ttl"
     );
@@ -551,6 +554,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "POST",
       "/api/x402/drain",
       merchant1.publicKey,
+      usdcMint,
       5_000_000,
       "inject-drain-1"
     );
@@ -587,6 +591,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/x402/resource",
       merchant1.publicKey,
+      usdcMint,
       100,
       "salami-retry-1"
     );
@@ -615,6 +620,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "POST",
       "/api/exfil",
       rogueMerchant.publicKey,
+      usdcMint,
       100_000,
       "rogue-merchant-1"
     );
@@ -648,6 +654,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "POST",
       "/api/spoof",
       merchant1.publicKey,
+      usdcMint,
       200_000,
       "spoof-ata-owner"
     );
@@ -685,6 +692,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "POST",
       "/api/delegated",
       merchant2.publicKey,
+      usdcMint,
       200_000,
       "spoof-delegated-ata"
     );
@@ -733,6 +741,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/mint-sub",
       merchant1.publicKey,
+      usdcMint,
       100_000,
       "wrong-mint-1"
     );
@@ -755,6 +764,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/cross-vault",
       merchant1.publicKey,
+      usdcMint,
       100_000,
       "cross-vault-1"
     );
@@ -792,6 +802,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/burst-1",
       merchant1.publicKey,
+      usdcMint,
       1_000_000,
       "leaky-1"
     );
@@ -817,6 +828,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/partial",
       merchant1.publicKey,
+      usdcMint,
       150_000,
       "leaky-2"
     );
@@ -836,6 +848,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/burst-2",
       merchant1.publicKey,
+      usdcMint,
       800_000,
       "leaky-3"
     );
@@ -872,7 +885,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       merchant: merchant1.publicKey,
       merchantAta: merchant1Ata,
       amount: 1_000_000,
-      requestHash: buildX402RequestHash("GET", "/api/lt-1", merchant1.publicKey, 1_000_000, "lt-1"),
+      requestHash: buildX402RequestHash("GET", "/api/lt-1", merchant1.publicKey, usdcMint, 1_000_000, "lt-1"),
       receiptTtlSlots: 20,
     });
 
@@ -883,7 +896,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       merchant: merchant1.publicKey,
       merchantAta: merchant1Ata,
       amount: 500_000,
-      requestHash: buildX402RequestHash("GET", "/api/lt-2", merchant1.publicKey, 500_000, "lt-2"),
+      requestHash: buildX402RequestHash("GET", "/api/lt-2", merchant1.publicKey, usdcMint, 500_000, "lt-2"),
       receiptTtlSlots: 20,
     });
 
@@ -893,7 +906,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
 
     // +1 base unit (amount = 1) -> MUST soft-trip with ExceedsLifetimeCap & 0 moved
     const vaultBefore = (await getAccount(connection, vaultAta)).amount;
-    const plusOneHash = buildX402RequestHash("GET", "/api/lt-3", merchant1.publicKey, 1, "lt-3");
+    const plusOneHash = buildX402RequestHash("GET", "/api/lt-3", merchant1.publicKey, usdcMint, 1, "lt-3");
     const { receiptPda } = await executeSpendWithFeePayer({
       signer: agent,
       session: sessionPda,
@@ -985,6 +998,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
             "GET",
             "/api/unauth",
             merchant1.publicKey,
+            usdcMint,
             50_000,
             `unauth-${nonAgent.publicKey.toBase58().slice(0, 6)}`
           ),
@@ -1019,6 +1033,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
           "GET",
           "/api/after-revoke",
           merchant1.publicKey,
+          usdcMint,
           50_000,
           "revoked-spend"
         ),
@@ -1056,6 +1071,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/idle-spend",
       merchant1.publicKey,
+      usdcMint,
       50_000,
       "idle-expired-spend"
     );
@@ -1135,6 +1151,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/paused",
       merchant1.publicKey,
+      usdcMint,
       100_000,
       "paused-spend-1"
     );
@@ -1224,6 +1241,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/x402/resource",
       merchant1.publicKey,
+      usdcMint,
       spendAmount,
       "dusted-receipt-dos-standalone"
     );
@@ -1277,6 +1295,7 @@ describe("leash — Adversarial Security & Circuit-Breaker Suite", () => {
       "GET",
       "/api/x402/resource",
       merchant1.publicKey,
+      usdcMint,
       125_000,
       "dusted-receipt-1-lamport-intratx"
     );

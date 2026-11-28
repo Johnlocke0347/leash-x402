@@ -68,10 +68,18 @@ All accounts include Anchor's 8-byte discriminator.
 | `session` | `Pubkey` | `Session` PDA that authorized the spend |
 | `merchant` | `Pubkey` | Verified allowlisted merchant wallet |
 | `amount` | `u64` | Exact SPL base units transferred |
-| `request_hash` | `[u8; 32]` | Deterministic `x402` challenge digest (`sha256(method\|path\|merchant\|amount\|nonce)`) |
+| `request_hash` | `[u8; 32]` | Deterministic mint-bound `x402` challenge digest (`sha256(method\|path\|merchant\|mint\|amount\|nonce)`) |
 | `expiry_slot` | `u64` | Slot at or after which the `Receipt` may be permissionlessly closed |
 | `rent_payer` | `Pubkey` | `agent_signer` who funded receipt rent (receives rent back on close) |
 | `bump` | `u8` | Canonical PDA bump |
+
+---
+
+### 2.4 Challenge Nonce Reuse Boundary
+
+The canonical preimage binds the caller-supplied `X-402-Nonce` (`sha256(method\|path\|merchant\|mint\|amount\|nonce)`), but the on-chain program cannot detect that a `Receipt` PDA with an identical `request_hash` previously existed and was closed via `close_expired_receipt` after `expiry_slot`. Re-submitting the same nonce after Receipt reap plus expiry of the off-chain single-use replay guard (30-minute Redis TTL in `app/src/lib/kv-store.ts`) re-settles the identical challenge a second time.
+
+This edge is bounded and self-harming to the attacker, never the merchant: the settlement destination is the fixed canonical `X402_MERCHANT_PUBKEY`, and `max_per_tx`, leaky-bucket, and `lifetime_cap` limits all still apply to the replaying session. Because the challenge nonce is issued fresh by the resource server in every `HTTP 402` response, reuse requires an agent to deliberately re-submit a stale nonce against the current challenge. **v2 fix:** fold `session.nonce` into the `Receipt` PDA seeds so each session owns an isolated receipt namespace, and/or track issued nonces server-side.
 
 ---
 
